@@ -81,6 +81,15 @@ public struct AtollNotchExperienceDescriptor: Codable, Sendable, Hashable, Ident
 
 public extension AtollNotchExperienceDescriptor {
     struct TabConfiguration: Codable, Sendable, Hashable {
+        /// How the tab's content is framed. Missing values mean `.standard`;
+        /// older hosts ignore the field.
+        public enum ContentLayout: String, Codable, Sendable, Hashable {
+            /// The standard branded extension container.
+            case standard
+            /// The extension owns its content surface; the tab selector keeps its branding.
+            case contentOnly
+        }
+
         public let title: String
         public let iconSymbolName: String?
         public let badgeIcon: AtollIconDescriptor?
@@ -89,6 +98,7 @@ public extension AtollNotchExperienceDescriptor {
         public let sections: [AtollNotchContentSection]
         public let webContent: AtollWidgetWebContentDescriptor?
         public let allowWebInteraction: Bool
+        public let contentLayout: ContentLayout?
         public let footnote: String?
 
         public init(
@@ -100,8 +110,10 @@ public extension AtollNotchExperienceDescriptor {
             sections: [AtollNotchContentSection] = [],
             webContent: AtollWidgetWebContentDescriptor? = nil,
             allowWebInteraction: Bool = false,
+            contentLayout: ContentLayout? = nil,
             footnote: String? = nil
         ) {
+            self.contentLayout = contentLayout
             self.title = title
             self.iconSymbolName = iconSymbolName
             self.badgeIcon = badgeIcon
