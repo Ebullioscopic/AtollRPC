@@ -49,6 +49,8 @@ public final class AtollProvider {
     private var handlers: [AtollCapability: AtollCommandHandler] = [:]
     private var wantedContinuations: [UUID: AsyncStream<Set<AtollCapability>>.Continuation] = [:]
     private var requestedCapabilities: [AtollCapability] = []
+    private var connectionHandlers: [UUID: @MainActor (Bool) -> Void] = [:]
+    private var connectTask: Task<Void, Error>?
 
     public init(
         displayName: String,
@@ -74,7 +76,10 @@ public final class AtollProvider {
             await self?.didConnect()
         }
         connection.onDisconnect = { [weak self] in
-            Task { @MainActor in self?.setWanted([]) }
+            Task { @MainActor in
+                self?.setWanted([])
+                self?.notifyConnection(false)
+            }
         }
     }
 
@@ -85,7 +90,7 @@ public final class AtollProvider {
     public func register(_ capabilities: [AtollCapability]) async throws -> AtollProviderRegistrationResult {
         // Connect first: the connect hook re-registers `requestedCapabilities`
         // on reconnects, and must not register them a second time here.
-        if !connection.connectionState { try await connection.connect() }
+        try await connectOnce()
         requestedCapabilities = capabilities
         return try await sendRegistration()
     }
@@ -101,6 +106,34 @@ public final class AtollProvider {
         connection.disconnect()
         acceptedCapabilities = []
         setWanted([])
+    }
+
+    /// Called with `true` when a connection (or reconnection) to Atoll is
+    /// established and registered, and `false` when it drops. Returns a token;
+    /// the handler stays registered until ``removeConnectionHandler(_:)``.
+    @discardableResult
+    public func onConnectionChange(_ handler: @escaping @MainActor (Bool) -> Void) -> UUID {
+        let id = UUID()
+        connectionHandlers[id] = handler
+        return id
+    }
+
+    public func removeConnectionHandler(_ id: UUID) {
+        connectionHandlers.removeValue(forKey: id)
+    }
+
+    /// Connects if needed. Concurrent callers share one attempt.
+    public func connectOnce() async throws {
+        if connection.connectionState { return }
+        if let connectTask { return try await connectTask.value }
+        let task = Task { try await connection.connect() }
+        connectTask = task
+        defer { connectTask = nil }
+        try await task.value
+    }
+
+    private func notifyConnection(_ connected: Bool) {
+        for handler in connectionHandlers.values { handler(connected) }
     }
 
     /// Registers the handler for commands of one capability (replacing any previous one).
@@ -182,6 +215,7 @@ public final class AtollProvider {
             setWanted(Set(info.capabilitiesWanted))
         }
         if !requestedCapabilities.isEmpty { _ = try? await sendRegistration() }
+        notifyConnection(true)
     }
 
     private func sendRegistration() async throws -> AtollProviderRegistrationResult {
