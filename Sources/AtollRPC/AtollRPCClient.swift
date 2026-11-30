@@ -37,21 +37,69 @@ public final class AtollRPCClient: @unchecked Sendable {
     
     /// The bundle identifier used for authorization. Defaults to `Bundle.main.bundleIdentifier`.
     public var bundleIdentifier: String
-    
+
+    /// What the connected Atoll reported in the `atoll.hello` handshake.
+    /// `nil` until connected, and for Atoll versions that predate protocol v2.
+    public private(set) var serverInfo: AtollHelloResult?
+
+    /// Protocol version spoken on the current connection (1 or 2).
+    public var protocolVersion: Int { serverInfo?.protocolVersion ?? 1 }
+
+    private let tokenStore: AtollTokenStore
+
     /// Initialize a new AtollRPCClient instance.
+    ///
+    /// Without a `port`, the client finds Atoll on its own: the unix socket
+    /// advertised by Atoll's discovery file, then the App Store edition's
+    /// WebSocket port (9021), then the open-source edition's (9020).
     /// - Parameters:
-    ///   - host: WebSocket server host (default: localhost)
-    ///   - port: WebSocket server port (default: 9020)
+    ///   - host: WebSocket server host, used only together with `port`.
+    ///   - port: Connect only to this WebSocket port (v1 behaviour).
     ///   - bundleIdentifier: App bundle identifier for authorization
+    ///   - tokenStore: Where the token issued on approval is kept (the app's keychain by default).
     public init(
-        host: String = AtollRPCDefaultHost,
-        port: Int = AtollRPCDefaultPort,
-        bundleIdentifier: String? = nil
+        host: String? = nil,
+        port: Int? = nil,
+        bundleIdentifier: String? = nil,
+        tokenStore: AtollTokenStore = AtollKeychainTokenStore()
     ) {
         self.connectionManager = RPCWebSocketManager(host: host, port: port)
         self.bundleIdentifier = bundleIdentifier ?? Bundle.main.bundleIdentifier ?? "unknown"
+        self.tokenStore = tokenStore
         setupNotificationHandlers()
         setupLifecycleObservers()
+        connectionManager.onConnect = { [weak self] in
+            await self?.performHello()
+        }
+    }
+
+    /// Forgets the token Atoll issued, so the user will be asked again.
+    public func forgetClientToken() {
+        tokenStore.setToken(nil, for: tokenKey)
+    }
+
+    private var tokenKey: String {
+        AtollTokenKey.make(bundleIdentifier: bundleIdentifier, edition: serverInfo?.edition ?? AtollDiscovery.read()?.edition)
+    }
+
+    /// Sends `atoll.hello`. Atoll versions without protocol v2 answer
+    /// "method not found", and the client carries on with v1 semantics.
+    private func performHello() async {
+        let params = AtollHelloParams(
+            bundleIdentifier: bundleIdentifier,
+            clientToken: tokenStore.token(for: tokenKey),
+            role: .extension,
+            sdk: "AtollRPC-swift/\(AtollRPCVersion)"
+        )
+        guard let encoded = try? AtollJSONValue(encoding: params),
+              let response = try? await connectionManager.sendRequest(method: AtollMethod.hello, params: AnyCodable(json: encoded)),
+              response.error == nil,
+              let result = response.result?.jsonValue,
+              let info = try? result.decode(AtollHelloResult.self) else {
+            serverInfo = nil
+            return
+        }
+        serverInfo = info
     }
     
     // MARK: - Connection
@@ -111,6 +159,9 @@ public final class AtollRPCClient: @unchecked Sendable {
         guard let result = response.result?.dictionary,
               let authorized = result["authorized"] as? Bool else {
             throw AtollRPCError.unknown("Invalid authorization response")
+        }
+        if authorized, let token = result["clientToken"] as? String, !token.isEmpty {
+            tokenStore.setToken(token, for: tokenKey)
         }
         return authorized
     }

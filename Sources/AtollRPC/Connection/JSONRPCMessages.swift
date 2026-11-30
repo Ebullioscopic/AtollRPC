@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import AtollRPCServerKit
 
 /// JSON-RPC 2.0 request message.
 struct JSONRPCRequest: Codable, Sendable {
@@ -107,6 +108,17 @@ struct AnyCodable: Codable, @unchecked Sendable {
         }
     }
     
+    /// Wraps a JSON value.
+    init(json: AtollJSONValue) {
+        self.value = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(json), options: [.fragmentsAllowed])) ?? NSNull()
+    }
+
+    /// This value as a Sendable JSON value.
+    var jsonValue: AtollJSONValue? {
+        guard let data = try? JSONEncoder().encode(self) else { return nil }
+        return try? JSONDecoder().decode(AtollJSONValue.self, from: data)
+    }
+
     // MARK: - Convenience accessors
     
     var dictionary: [String: Any]? { value as? [String: Any] }

@@ -2,210 +2,211 @@
 //  RPCWebSocketManager.swift
 //  AtollRPC
 //
-//  Manages WebSocket connection to Atoll's JSON-RPC server.
+//  Manages the connection to Atoll's JSON-RPC server over whichever transport
+//  is available (unix domain socket or WebSocket).
 //
 
 import Foundation
+import AtollRPCServerKit
 
-/// Manages the WebSocket connection and JSON-RPC message transport.
+/// Outcome of handling a request Atoll sent to this client.
+enum RPCRequestOutcome: Sendable {
+    case result(AtollJSONValue)
+    case error(code: Int, message: String)
+}
+
+/// Manages the connection and JSON-RPC message transport.
 final class RPCWebSocketManager: NSObject, @unchecked Sendable {
-    private let host: String
-    private let port: Int
-    private var webSocketTask: URLSessionWebSocketTask?
-    private let session: URLSession
-    private let queue = DispatchQueue(label: "com.atoll.rpc.websocket")
-    
+    private let explicitHost: String?
+    private let explicitPort: Int?
+    private let discoveryDirectory: URL
+    private let allowWebSocket: Bool
+    private let session = URLSession(configuration: .ephemeral)
+    private let queue = DispatchQueue(label: "com.atoll.rpc.connection")
+    private let lock = NSLock()
+
+    private var channel: RPCChannel?
     private var pendingRequests: [String: CheckedContinuation<JSONRPCResponse, Error>] = [:]
-    private let pendingLock = NSLock()
-    
-    var onNotification: ((String, AnyCodable?) -> Void)?
-    var onDisconnect: (() -> Void)?
-    
     private var isConnected = false
     private var reconnectAttempts = 0
     private let maxReconnectAttempts = 5
     private let baseReconnectDelay: TimeInterval = 1.0
     private var shouldReconnect = true
-    
-    init(host: String = AtollRPCDefaultHost, port: Int = AtollRPCDefaultPort) {
-        self.host = host
-        self.port = port
-        self.session = URLSession(configuration: .default)
+    private(set) var currentEndpoint: RPCEndpoint?
+
+    var onNotification: (@Sendable (String, AnyCodable?) -> Void)?
+    var onRequest: (@Sendable (String, AtollJSONValue?) async -> RPCRequestOutcome)?
+    var onConnect: (@Sendable () async -> Void)?
+    var onDisconnect: (@Sendable () -> Void)?
+    var requestTimeout: TimeInterval = 15
+
+    /// - Parameters:
+    ///   - host/port: when `port` is given, only that WebSocket endpoint is used (v1 behaviour).
+    ///   - allowWebSocket: providers set this to false; Atoll accepts them only on the unix socket.
+    init(host: String? = nil, port: Int? = nil, discoveryDirectory: URL = AtollDiscovery.defaultDirectory, allowWebSocket: Bool = true) {
+        self.explicitHost = host
+        self.explicitPort = port
+        self.discoveryDirectory = discoveryDirectory
+        self.allowWebSocket = allowWebSocket
         super.init()
     }
-    
+
     // MARK: - Connection Lifecycle
-    
+
     func connect() async throws {
-        guard !isConnected else { return }
-        
-        guard let url = URL(string: "ws://\(host):\(port)") else {
-            throw AtollRPCError.connectionFailed(underlying: "Invalid URL")
+        if lock.withLock({ isConnected }) { return }
+        lock.withLock { shouldReconnect = true }
+
+        let candidates = RPCEndpoint.candidates(
+            host: explicitHost,
+            port: explicitPort,
+            discovery: AtollDiscovery.read(from: discoveryDirectory),
+            discoveryDirectory: discoveryDirectory,
+            allowWebSocket: allowWebSocket
+        )
+        var lastError: Error = AtollRPCError.atollNotReachable
+        for endpoint in candidates {
+            let channel = makeChannel(for: endpoint, session: session)
+            do {
+                try await channel.open()
+                lock.withLock {
+                    self.channel = channel
+                    self.currentEndpoint = endpoint
+                    self.isConnected = true
+                    self.reconnectAttempts = 0
+                }
+                channel.startReceiving(
+                    onMessage: { [weak self] data in self?.handleMessage(data) },
+                    onClose: { [weak self, weak channel] error in
+                        guard let self, let channel else { return }
+                        self.handleDisconnection(of: channel, error: error)
+                    }
+                )
+                await onConnect?()
+                return
+            } catch {
+                channel.close()
+                lastError = error
+            }
         }
-        
-        let task = session.webSocketTask(with: url)
-        self.webSocketTask = task
-        task.resume()
-        
-        // Wait briefly to verify connection
-        do {
-            try await ping()
-            isConnected = true
-            reconnectAttempts = 0
-            startReceiveLoop()
-        } catch {
-            webSocketTask?.cancel(with: .goingAway, reason: nil)
-            webSocketTask = nil
-            throw AtollRPCError.atollNotReachable
-        }
+        throw (lastError as? AtollRPCError) ?? AtollRPCError.atollNotReachable
     }
-    
+
     func disconnect() {
-        shouldReconnect = false
-        isConnected = false
-        webSocketTask?.cancel(with: .normalClosure, reason: nil)
-        webSocketTask = nil
-        
-        // Fail all pending requests
-        pendingLock.lock()
-        let pending = pendingRequests
-        pendingRequests.removeAll()
-        pendingLock.unlock()
-        
-        for (_, continuation) in pending {
-            continuation.resume(throwing: AtollRPCError.serviceUnavailable)
+        let (channel, pending) = lock.withLock { () -> (RPCChannel?, [String: CheckedContinuation<JSONRPCResponse, Error>]) in
+            shouldReconnect = false
+            isConnected = false
+            let channel = self.channel
+            self.channel = nil
+            let pending = pendingRequests
+            pendingRequests.removeAll()
+            return (channel, pending)
         }
+        channel?.close()
+        for continuation in pending.values { continuation.resume(throwing: AtollRPCError.serviceUnavailable) }
     }
-    
-    var connectionState: Bool { isConnected }
-    
+
+    var connectionState: Bool { lock.withLock { isConnected } }
+
     // MARK: - JSON-RPC Transport
-    
+
     func sendRequest(method: String, params: AnyCodable? = nil) async throws -> JSONRPCResponse {
-        guard isConnected, let task = webSocketTask else {
+        guard let channel = lock.withLock({ isConnected ? self.channel : nil }) else {
             throw AtollRPCError.atollNotReachable
         }
-        
         let requestId = UUID().uuidString
-        let request = JSONRPCRequest(method: method, params: params, id: requestId)
-        
-        let encoder = JSONEncoder()
-        let data = try encoder.encode(request)
-        
-        let message = URLSessionWebSocketTask.Message.data(data)
-        try await task.send(message)
-        
+        let data = try JSONEncoder().encode(JSONRPCRequest(method: method, params: params, id: requestId))
+
         return try await withCheckedThrowingContinuation { continuation in
-            pendingLock.lock()
-            pendingRequests[requestId] = continuation
-            pendingLock.unlock()
-            
-            // Timeout after 15 seconds
-            queue.asyncAfter(deadline: .now() + 15) { [weak self] in
-                self?.pendingLock.lock()
-                if let cont = self?.pendingRequests.removeValue(forKey: requestId) {
-                    self?.pendingLock.unlock()
-                    cont.resume(throwing: AtollRPCError.timeout)
-                } else {
-                    self?.pendingLock.unlock()
+            lock.withLock { pendingRequests[requestId] = continuation }
+            Task {
+                do {
+                    try await channel.send(data)
+                } catch {
+                    self.failPending(requestId, error: AtollRPCError.connectionFailed(underlying: error.localizedDescription))
                 }
+            }
+            queue.asyncAfter(deadline: .now() + requestTimeout) { [weak self] in
+                self?.failPending(requestId, error: AtollRPCError.timeout)
             }
         }
     }
-    
-    // MARK: - Private
-    
-    private func ping() async throws {
-        guard let task = webSocketTask else {
+
+    func sendNotification(method: String, params: AnyCodable?) async throws {
+        guard let channel = lock.withLock({ isConnected ? self.channel : nil }) else {
             throw AtollRPCError.atollNotReachable
         }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            task.sendPing { error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
-                }
+        try await channel.send(JSONEncoder().encode(JSONRPCNotification(jsonrpc: "2.0", method: method, params: params)))
+    }
+
+    // MARK: - Private
+
+    private func failPending(_ id: String, error: Error) {
+        lock.withLock { pendingRequests.removeValue(forKey: id) }?.resume(throwing: error)
+    }
+
+    private func handleMessage(_ data: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        let method = object["method"] as? String
+        let rawID = object["id"]
+
+        if let method, let rawID, !(rawID is NSNull) {
+            handleIncomingRequest(method: method, rawID: rawID, data: data)
+            return
+        }
+        if method == nil, let responseID = (rawID as? String) ?? (rawID as? NSNumber)?.stringValue {
+            guard let response = try? JSONDecoder().decode(JSONRPCResponse.self, from: data) else { return }
+            lock.withLock { pendingRequests.removeValue(forKey: responseID) }?.resume(returning: response)
+            return
+        }
+        if let method {
+            let params = (try? JSONDecoder().decode(JSONRPCNotification.self, from: data))?.params
+            onNotification?(method, params)
+        }
+    }
+
+    /// Requests from Atoll to this client (provider commands).
+    private func handleIncomingRequest(method: String, rawID: Any, data: Data) {
+        struct Incoming: Decodable { let params: AtollJSONValue? }
+        let params = (try? JSONDecoder().decode(Incoming.self, from: data))?.params
+        let id: AtollJSONValue = (rawID as? String).map { .string($0) } ?? .number((rawID as? NSNumber)?.doubleValue ?? 0)
+        Task {
+            let outcome = await onRequest?(method, params) ?? .error(code: AtollRPCErrorCode.methodNotFound.rawValue, message: "Method not found")
+            var reply: [String: AtollJSONValue] = ["jsonrpc": .string("2.0"), "id": id]
+            switch outcome {
+            case .result(let value): reply["result"] = value
+            case .error(let code, let message): reply["error"] = .object(["code": .number(Double(code)), "message": .string(message)])
             }
+            guard let channel = lock.withLock({ self.channel }),
+                  let encoded = try? JSONEncoder().encode(AtollJSONValue.object(reply)) else { return }
+            try? await channel.send(encoded)
         }
     }
-    
-    private func startReceiveLoop() {
-        guard let task = webSocketTask, isConnected else { return }
-        
-        task.receive { [weak self] result in
-            guard let self else { return }
-            
-            switch result {
-            case .success(let message):
-                self.handleMessage(message)
-                self.startReceiveLoop()
-                
-            case .failure(let error):
-                self.handleDisconnection(error: error)
-            }
+
+    private func handleDisconnection(of closedChannel: RPCChannel, error: Error?) {
+        let (pending, reconnect, attempt) = lock.withLock { () -> ([String: CheckedContinuation<JSONRPCResponse, Error>], Bool, Int) in
+            guard channel === closedChannel else { return ([:], false, 0) }
+            isConnected = false
+            channel = nil
+            let pending = pendingRequests
+            pendingRequests.removeAll()
+            let reconnect = shouldReconnect && reconnectAttempts < maxReconnectAttempts
+            if reconnect { reconnectAttempts += 1 }
+            return (pending, reconnect, reconnectAttempts)
         }
-    }
-    
-    private func handleMessage(_ message: URLSessionWebSocketTask.Message) {
-        let data: Data
-        switch message {
-        case .data(let d):
-            data = d
-        case .string(let s):
-            data = Data(s.utf8)
-        @unknown default:
-            return
-        }
-        
-        let decoder = JSONDecoder()
-        
-        // Try to decode as a response (has id)
-        if let response = try? decoder.decode(JSONRPCResponse.self, from: data),
-           let responseId = response.id {
-            pendingLock.lock()
-            let continuation = pendingRequests.removeValue(forKey: responseId)
-            pendingLock.unlock()
-            continuation?.resume(returning: response)
-            return
-        }
-        
-        // Try to decode as a notification (no id)
-        if let notification = try? decoder.decode(JSONRPCNotification.self, from: data) {
-            onNotification?(notification.method, notification.params)
-            return
-        }
-    }
-    
-    private func handleDisconnection(error: Error) {
-        isConnected = false
-        webSocketTask = nil
-        
-        // Fail all pending requests
-        pendingLock.lock()
-        let pending = pendingRequests
-        pendingRequests.removeAll()
-        pendingLock.unlock()
-        
-        for (_, continuation) in pending {
-            continuation.resume(throwing: AtollRPCError.connectionFailed(underlying: error.localizedDescription))
-        }
-        
+        let reason = error?.localizedDescription ?? "Connection closed"
+        for continuation in pending.values { continuation.resume(throwing: AtollRPCError.connectionFailed(underlying: reason)) }
         onDisconnect?()
-        
-        // Auto-reconnect
-        if shouldReconnect && reconnectAttempts < maxReconnectAttempts {
-            reconnectAttempts += 1
-            let delay = baseReconnectDelay * pow(2.0, Double(reconnectAttempts - 1))
+
+        if reconnect {
+            let delay = baseReconnectDelay * pow(2.0, Double(attempt - 1))
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                Task {
-                    try? await self?.connect()
-                }
+                Task { try? await self?.connect() }
             }
         }
     }
-    
+
     deinit {
-        disconnect()
+        channel?.close()
     }
 }

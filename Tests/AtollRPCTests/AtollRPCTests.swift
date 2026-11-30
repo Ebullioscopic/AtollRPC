@@ -2,7 +2,7 @@ import Testing
 @testable import AtollRPC
 
 @Test func testVersion() async throws {
-    #expect(AtollRPCVersion == "1.0.0")
+    #expect(AtollRPCVersion == "2.0.0")
 }
 
 @Test func testColorDescriptor() async throws {

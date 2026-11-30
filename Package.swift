@@ -13,16 +13,24 @@ let package = Package(
             name: "AtollRPC",
             targets: ["AtollRPC"]
         ),
+        .library(
+            name: "AtollRPCServerKit",
+            targets: ["AtollRPCServerKit"]
+        ),
     ],
     targets: [
         .target(
+            name: "AtollRPCServerKit",
+            path: "Sources/AtollRPCServerKit"
+        ),
+        .target(
             name: "AtollRPC",
-            dependencies: [],
+            dependencies: ["AtollRPCServerKit"],
             path: "Sources/AtollRPC"
         ),
         .testTarget(
             name: "AtollRPCTests",
-            dependencies: ["AtollRPC"]
+            dependencies: ["AtollRPC", "AtollRPCServerKit"]
         ),
     ]
 )

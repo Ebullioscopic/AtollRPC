@@ -3,16 +3,21 @@
 //  AtollRPC
 //
 //  A Swift SDK for third-party apps to display live activities, lock screen widgets,
-//  and notch experiences in Atoll via JSON-RPC over WebSocket.
+//  and notch experiences in Atoll, and for provider apps to supply system data,
+//  via JSON-RPC over a unix domain socket or WebSocket.
 //
 
 import Foundation
+@_exported import AtollRPCServerKit
 
 /// AtollRPC version
-public let AtollRPCVersion: String = "1.0.0"
+public let AtollRPCVersion: String = "2.0.0"
 
-/// Default WebSocket server port for Atoll RPC
+/// WebSocket port of the open-source edition of Atoll.
 public let AtollRPCDefaultPort: Int = 9020
+
+/// WebSocket port of the Mac App Store edition of Atoll.
+public let AtollRPCAppStorePort: Int = 9021
 
 /// Default WebSocket server host for Atoll RPC
 public let AtollRPCDefaultHost: String = "localhost"
