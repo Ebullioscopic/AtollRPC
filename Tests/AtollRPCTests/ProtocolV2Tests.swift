@@ -35,6 +35,19 @@ struct PayloadTests {
         #expect(json["source"]?.stringValue == "key")
     }
 
+    @Test func brightnessDisplayNameIsOptionalOnTheWire() throws {
+        let named = AtollBrightnessChange(level: 0.4, displayID: 7, isBuiltIn: false, source: .external, displayName: "LG UltraFine")
+        #expect(try AtollJSONValue(encoding: named)["displayName"]?.stringValue == "LG UltraFine")
+
+        let unnamed = AtollBrightnessChange(level: 0.4, displayID: 7, isBuiltIn: false, source: .external)
+        #expect(try AtollJSONValue(encoding: unnamed)["displayName"] == nil)
+
+        let legacy = Data(#"{"level":0.4,"displayID":7,"isBuiltIn":false,"source":"key"}"#.utf8)
+        let decoded = try JSONDecoder().decode(AtollBrightnessChange.self, from: legacy)
+        #expect(decoded.displayName == nil)
+        #expect(decoded.displayID == 7)
+    }
+
     @Test func mediaCommandsRoundTrip() {
         let commands: [AtollMediaCommand] = [.play, .pause, .toggle, .next, .previous, .seek(position: 42), .setShuffle(true), .setRepeat(.one), .favorite(false)]
         for command in commands {

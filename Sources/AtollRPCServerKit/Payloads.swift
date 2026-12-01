@@ -38,12 +38,15 @@ public struct AtollBrightnessChange: Codable, Sendable, Equatable {
     public var displayID: UInt32
     public var isBuiltIn: Bool
     public var source: AtollChangeSource
+    /// Localized display name, e.g. "LG UltraFine". Optional; omitted from the payload when `nil`.
+    public var displayName: String?
 
-    public init(level: Double, displayID: UInt32, isBuiltIn: Bool, source: AtollChangeSource) {
+    public init(level: Double, displayID: UInt32, isBuiltIn: Bool, source: AtollChangeSource, displayName: String? = nil) {
         self.level = level
         self.displayID = displayID
         self.isBuiltIn = isBuiltIn
         self.source = source
+        self.displayName = displayName
     }
 }
 

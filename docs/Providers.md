@@ -126,7 +126,7 @@ Each event is wrapped in an `atoll.provider.event` notification carrying the cap
 | Method | Payload type |
 |--------|--------------|
 | `sendVolumeChanged(_:)` | `AtollVolumeChange` (`level`, `muted`, `device` with `name` and `kind`, `source`) |
-| `sendBrightnessChanged(_:)` | `AtollBrightnessChange` (`level`, `displayID`, `isBuiltIn`, `source`) |
+| `sendBrightnessChanged(_:)` | `AtollBrightnessChange` (`level`, `displayID`, `isBuiltIn`, `source`, optional `displayName`) |
 | `sendKeyboardBacklightChanged(_:)` | `AtollKeyboardBacklightChange` (`level`) |
 | `sendNowPlaying(_:)` | `AtollNowPlaying` |
 | `clearNowPlaying()` | empty payload, event `cleared` |

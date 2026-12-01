@@ -18,6 +18,7 @@ Protocol v2. Clients remain compatible with Atoll builds that speak protocol v1,
 - `AtollRPCServerKit` library product with the wire types, frame codec, discovery and token helpers for host implementations.
 - Error codes `-32006` (`notPaired`), `-32007` (`providerRejected`) and `-32008` (`transportNotAllowed`) in `AtollRPCErrorCode`.
 - `TabConfiguration.contentLayout` (`.standard`, `.contentOnly`) for notch experience tabs.
+- Optional `displayName` on `AtollBrightnessChange`, so hosts can label external display brightness changes. Omitted from the payload when `nil`.
 
 ### Changed
 
