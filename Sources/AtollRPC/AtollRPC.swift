@@ -19,5 +19,8 @@ public let AtollRPCDefaultPort: Int = 9020
 /// WebSocket port of the Mac App Store edition of Atoll.
 public let AtollRPCAppStorePort: Int = 9021
 
+/// Loopback WebSocket ports the Mac App Store edition of Atoll may listen on (first free one wins).
+public let AtollRPCAppStorePorts: ClosedRange<Int> = 9021...9029
+
 /// Default WebSocket server host for Atoll RPC
 public let AtollRPCDefaultHost: String = "localhost"

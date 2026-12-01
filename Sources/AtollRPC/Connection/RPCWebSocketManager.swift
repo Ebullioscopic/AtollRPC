@@ -20,7 +20,7 @@ final class RPCWebSocketManager: NSObject, @unchecked Sendable {
     private let explicitHost: String?
     private let explicitPort: Int?
     private let discoveryDirectory: URL
-    private let allowWebSocket: Bool
+    private let providerWebSocketPorts: [Int]?
     private let session = URLSession(configuration: .ephemeral)
     private let queue = DispatchQueue(label: "com.atoll.rpc.connection")
     private let lock = NSLock()
@@ -36,18 +36,21 @@ final class RPCWebSocketManager: NSObject, @unchecked Sendable {
 
     var onNotification: (@Sendable (String, AnyCodable?) -> Void)?
     var onRequest: (@Sendable (String, AtollJSONValue?) async -> RPCRequestOutcome)?
-    var onConnect: (@Sendable () async -> Void)?
+    /// Runs once a channel is open, before `connect()` returns. Throwing rejects the
+    /// endpoint: the channel is closed quietly and the next candidate is tried.
+    var onConnect: (@Sendable (RPCEndpoint) async throws -> Void)?
     var onDisconnect: (@Sendable () -> Void)?
     var requestTimeout: TimeInterval = 15
 
     /// - Parameters:
     ///   - host/port: when `port` is given, only that WebSocket endpoint is used (v1 behaviour).
-    ///   - allowWebSocket: providers set this to false; Atoll accepts them only on the unix socket.
-    init(host: String? = nil, port: Int? = nil, discoveryDirectory: URL = AtollDiscovery.defaultDirectory, allowWebSocket: Bool = true) {
+    ///   - providerWebSocketPorts: set for providers. They try the unix socket first, then
+    ///     only these loopback WebSocket ports (the App Store edition's).
+    init(host: String? = nil, port: Int? = nil, discoveryDirectory: URL = AtollDiscovery.defaultDirectory, providerWebSocketPorts: [Int]? = nil) {
         self.explicitHost = host
         self.explicitPort = port
         self.discoveryDirectory = discoveryDirectory
-        self.allowWebSocket = allowWebSocket
+        self.providerWebSocketPorts = providerWebSocketPorts
         super.init()
     }
 
@@ -57,18 +60,21 @@ final class RPCWebSocketManager: NSObject, @unchecked Sendable {
         if lock.withLock({ isConnected }) { return }
         lock.withLock { shouldReconnect = true }
 
-        let candidates = RPCEndpoint.candidates(
-            host: explicitHost,
-            port: explicitPort,
-            discovery: AtollDiscovery.read(from: discoveryDirectory),
-            discoveryDirectory: discoveryDirectory,
-            allowWebSocket: allowWebSocket
-        )
+        let discovery = AtollDiscovery.read(from: discoveryDirectory)
+        let candidates = providerWebSocketPorts.map {
+            RPCEndpoint.providerCandidates(discovery: discovery, discoveryDirectory: discoveryDirectory, webSocketPorts: $0)
+        } ?? RPCEndpoint.candidates(host: explicitHost, port: explicitPort, discovery: discovery, discoveryDirectory: discoveryDirectory)
         var lastError: Error = AtollRPCError.atollNotReachable
         for endpoint in candidates {
             let channel = makeChannel(for: endpoint, session: session)
             do {
                 try await channel.open()
+            } catch {
+                channel.close()
+                lastError = Self.moreInformative(lastError, error)
+                continue
+            }
+            do {
                 lock.withLock {
                     self.channel = channel
                     self.currentEndpoint = endpoint
@@ -82,14 +88,39 @@ final class RPCWebSocketManager: NSObject, @unchecked Sendable {
                         self.handleDisconnection(of: channel, error: error)
                     }
                 )
-                await onConnect?()
+                try await onConnect?(endpoint)
                 return
             } catch {
-                channel.close()
-                lastError = error
+                drop(channel)
+                lastError = Self.moreInformative(lastError, error)
             }
         }
         throw (lastError as? AtollRPCError) ?? AtollRPCError.atollNotReachable
+    }
+
+    /// An answer from Atoll (an RPC error) says more than a port nobody listens on.
+    private static func moreInformative(_ current: Error, _ new: Error) -> Error {
+        isRPCError(current) && !isRPCError(new) ? current : new
+    }
+
+    private static func isRPCError(_ error: Error) -> Bool {
+        if case AtollRPCError.rpcError = error { return true }
+        return false
+    }
+
+    /// Closes a channel `onConnect` rejected, without reporting a disconnection or reconnecting.
+    private func drop(_ rejected: RPCChannel) {
+        let pending = lock.withLock { () -> [String: CheckedContinuation<JSONRPCResponse, Error>] in
+            guard channel === rejected else { return [:] }
+            channel = nil
+            currentEndpoint = nil
+            isConnected = false
+            let pending = pendingRequests
+            pendingRequests.removeAll()
+            return pending
+        }
+        rejected.close()
+        for continuation in pending.values { continuation.resume(throwing: AtollRPCError.atollNotReachable) }
     }
 
     func disconnect() {
@@ -110,7 +141,7 @@ final class RPCWebSocketManager: NSObject, @unchecked Sendable {
 
     // MARK: - JSON-RPC Transport
 
-    func sendRequest(method: String, params: AnyCodable? = nil) async throws -> JSONRPCResponse {
+    func sendRequest(method: String, params: AnyCodable? = nil, timeout: TimeInterval? = nil) async throws -> JSONRPCResponse {
         guard let channel = lock.withLock({ isConnected ? self.channel : nil }) else {
             throw AtollRPCError.atollNotReachable
         }
@@ -126,7 +157,7 @@ final class RPCWebSocketManager: NSObject, @unchecked Sendable {
                     self.failPending(requestId, error: AtollRPCError.connectionFailed(underlying: error.localizedDescription))
                 }
             }
-            queue.asyncAfter(deadline: .now() + requestTimeout) { [weak self] in
+            queue.asyncAfter(deadline: .now() + (timeout ?? requestTimeout)) { [weak self] in
                 self?.failPending(requestId, error: AtollRPCError.timeout)
             }
         }
@@ -201,7 +232,9 @@ final class RPCWebSocketManager: NSObject, @unchecked Sendable {
         if reconnect {
             let delay = baseReconnectDelay * pow(2.0, Double(attempt - 1))
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                Task { try? await self?.connect() }
+                // `disconnect()` may have been called while waiting.
+                guard let self, self.lock.withLock({ self.shouldReconnect }) else { return }
+                Task { try? await self.connect() }
             }
         }
     }

@@ -8,14 +8,14 @@ AtollRPC carries JSON-RPC 2.0 messages over one of two transports. The messages 
 | Address | `rpc.sock`, named in the discovery file | `ws://127.0.0.1:9021` (App Store) or `ws://localhost:9020` (open source) |
 | Framing | 4-byte big-endian length prefix | one message per WebSocket frame |
 | Client apps | yes | yes |
-| Providers | yes | no (`-32008 transportNotAllowed`) |
+| Providers | yes; Atoll's team is trusted by signature | App Store edition only, after the user approves (fallback) |
 
 ## Editions and ports
 
 | Edition | `AtollEdition` raw value | Port | Constant |
 |---------|--------------------------|------|----------|
 | Open source | `opensource` | 9020 | `AtollRPCDefaultPort` |
-| Mac App Store | `appstore` | 9021 | `AtollRPCAppStorePort` |
+| Mac App Store | `appstore` | 9021 (first free of 9021–9029) | `AtollRPCAppStorePort`, `AtollRPCAppStorePorts` |
 
 The editions use different ports so that a client can tell them apart. The running edition is recorded in the discovery file and reported in the handshake, where it is available as `serverInfo?.edition`.
 
@@ -67,11 +67,13 @@ let openSourceOnly = AtollRPCClient(port: AtollRPCDefaultPort)     // ws://127.0
 let appStoreOnly = AtollRPCClient(host: "127.0.0.1", port: AtollRPCAppStorePort)
 ```
 
-`AtollProvider` considers only step 1. Without a discovery file or socket, `register(_:)` throws `AtollRPCError.atollNotReachable`.
+`AtollProvider` tries step 1, then `ws://127.0.0.1` on 9021 to 9029 (the advertised port first when the discovery file is readable). It never tries the open-source port, and it drops any WebSocket endpoint whose `atoll.hello` doesn't report `edition: "appstore"`. Over WebSocket, `register(_:)` asks the user's approval before registering when Atoll doesn't know the app; see [Providers](Providers.md#connecting-socket-first-websocket-with-approval). When nothing answers, `register(_:)` throws `AtollRPCError.atollNotReachable`.
 
 ### Sandboxing
 
-A sandboxed app needs the `com.apple.security.network.client` entitlement to reach Atoll over WebSocket. The unix socket lives in Atoll's app group container, which a sandboxed app outside that group generally cannot open; such apps fall back to WebSocket automatically. Providers, which require the socket, are therefore normally non-sandboxed apps or helpers.
+A sandboxed app needs the `com.apple.security.network.client` entitlement to reach Atoll over WebSocket. The unix socket lives in Atoll's app group container, which a sandboxed app outside that group generally cannot open; such apps fall back to WebSocket automatically.
+
+On macOS 15 and later, a non-sandboxed app without a provisioning profile that authorizes the group is also denied the container (`kTCCServiceSystemPolicyAppData`), even when it is signed by Atoll's team. Providers in that situation use the WebSocket fallback, where the user approves them once.
 
 ## Unix socket framing
 
@@ -124,7 +126,8 @@ Hosts store only a hash of each token. `AtollToken.generate()` creates 256 rando
 
 | Setting | Value |
 |---------|-------|
-| Unix socket connect timeout | 3 seconds |
+| Unix socket and WebSocket connect timeout | 3 seconds |
+| Provider approval (`atoll.requestAuthorization`) | 150 seconds |
 | Request timeout | 15 seconds (`AtollRPCError.timeout`) |
 | Reconnect attempts after a drop | 5, with delays of 1, 2, 4, 8 and 16 seconds |
 
@@ -137,5 +140,5 @@ Pending requests fail with `AtollRPCError.connectionFailed` when the connection 
 1. Listen on a unix socket in its group container and, optionally, on its edition's WebSocket port.
 2. Write `rpc.json` once listening, and remove it on exit.
 3. Answer `atoll.hello`, and keep serving v1 clients that skip it.
-4. Reject `role: "provider"` connections on WebSocket with `-32008`.
+4. Take `role: "provider"` connections on WebSocket only from clients the user approved (a valid `clientToken`); answer others' `atoll.provider.register` with `-32006`. Hosts that don't support providers on WebSocket answer with `-32008`.
 5. Send `atoll.provider.status` whenever the set of wanted capabilities changes.

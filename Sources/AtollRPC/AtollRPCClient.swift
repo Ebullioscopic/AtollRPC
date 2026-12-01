@@ -68,7 +68,7 @@ public final class AtollRPCClient: @unchecked Sendable {
         self.tokenStore = tokenStore
         setupNotificationHandlers()
         setupLifecycleObservers()
-        connectionManager.onConnect = { [weak self] in
+        connectionManager.onConnect = { [weak self] _ in
             await self?.performHello()
         }
     }

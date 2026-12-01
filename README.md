@@ -98,7 +98,7 @@ func startProvider() async throws {
 }
 ```
 
-Providers connect only over the unix socket. See [Providers](docs/Providers.md) for every capability, event and command.
+Providers prefer the unix socket and fall back to the App Store edition's loopback WebSocket, where the user approves them once. See [Providers](docs/Providers.md) for every capability, event and command.
 
 ## Editions, ports and discovery
 

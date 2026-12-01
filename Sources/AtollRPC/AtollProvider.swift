@@ -15,10 +15,18 @@ public typealias AtollCommandHandler = @Sendable (AtollProviderCommand) async th
 /// A connection through which an app offers capabilities — volume and
 /// brightness changes, now playing information, media control — to Atoll.
 ///
-/// Providers connect only over the unix domain socket Atoll advertises in its
-/// discovery file; Atoll rejects providers on WebSocket. Atoll tells providers
-/// which capabilities it currently needs (``wantedCapabilities``): run the
-/// monitors behind a capability only while it is wanted.
+/// Providers prefer the unix domain socket Atoll advertises in its discovery
+/// file, where a provider signed by Atoll's team is trusted without asking.
+/// When that file or socket can't be reached (non-sandboxed apps without a
+/// provisioning profile are denied the app group container on macOS 15+), the
+/// provider falls back to the App Store edition's loopback WebSocket
+/// (`ws://127.0.0.1:9021…9029`). There ``register(_:)`` first asks Atoll for
+/// approval (`atoll.requestAuthorization`, listing the capabilities) and keeps
+/// the token Atoll issues in ``AtollTokenStore``, so the user is asked once.
+///
+/// Atoll tells providers which capabilities it currently needs
+/// (``wantedCapabilities``): run the monitors behind a capability only while
+/// it is wanted.
 ///
 /// ```swift
 /// let provider = AtollProvider(displayName: "My Provider")
@@ -43,6 +51,11 @@ public final class AtollProvider {
     public private(set) var wantedCapabilities: Set<AtollCapability> = []
     /// What Atoll reported in the handshake.
     public private(set) var serverInfo: AtollHelloResult?
+    /// How the current connection reaches Atoll; `nil` while disconnected.
+    public private(set) var transport: AtollProviderTransport?
+
+    /// How long ``register(_:)`` waits for the user to answer Atoll's approval prompt.
+    static let authorizationTimeout: TimeInterval = 150
 
     private let connection: RPCWebSocketManager
     private let tokenStore: AtollTokenStore
@@ -57,13 +70,14 @@ public final class AtollProvider {
         version: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0",
         bundleIdentifier: String? = nil,
         discoveryDirectory: URL = AtollDiscovery.defaultDirectory,
-        tokenStore: AtollTokenStore = AtollKeychainTokenStore()
+        tokenStore: AtollTokenStore = AtollKeychainTokenStore(),
+        webSocketPorts: [Int] = Array(AtollRPCAppStorePorts)
     ) {
         self.displayName = displayName
         self.version = version
         self.bundleIdentifier = bundleIdentifier ?? Bundle.main.bundleIdentifier ?? "unknown"
         self.tokenStore = tokenStore
-        self.connection = RPCWebSocketManager(discoveryDirectory: discoveryDirectory, allowWebSocket: false)
+        self.connection = RPCWebSocketManager(discoveryDirectory: discoveryDirectory, providerWebSocketPorts: webSocketPorts)
         connection.onNotification = { [weak self] method, params in
             let json = params?.jsonValue
             Task { @MainActor in self?.handleNotification(method, json) }
@@ -72,11 +86,13 @@ public final class AtollProvider {
             guard let self else { return .error(code: AtollRPCErrorCode.internalError.rawValue, message: "Provider gone") }
             return await self.handleRequest(method, params)
         }
-        connection.onConnect = { [weak self] in
-            await self?.didConnect()
+        connection.onConnect = { [weak self] endpoint in
+            try await self?.didConnect(via: endpoint)
         }
         connection.onDisconnect = { [weak self] in
             Task { @MainActor in
+                self?.transport = nil
+                self?.acceptedCapabilities = []
                 self?.setWanted([])
                 self?.notifyConnection(false)
             }
@@ -86,12 +102,17 @@ public final class AtollProvider {
     public var isConnected: Bool { connection.connectionState }
 
     /// Connects (if needed) and registers capabilities. Reconnects register them again.
+    ///
+    /// Over the WebSocket fallback, an app Atoll doesn't know yet is first
+    /// submitted for the user's approval; this call then waits for the answer.
+    /// A refusal throws `notPaired`.
     @discardableResult
     public func register(_ capabilities: [AtollCapability]) async throws -> AtollProviderRegistrationResult {
         // Connect first: the connect hook re-registers `requestedCapabilities`
         // on reconnects, and must not register them a second time here.
         try await connectOnce()
         requestedCapabilities = capabilities
+        try await authorizeIfNeeded(capabilities)
         return try await sendRegistration()
     }
 
@@ -104,6 +125,7 @@ public final class AtollProvider {
 
     public func disconnect() {
         connection.disconnect()
+        transport = nil
         acceptedCapabilities = []
         setWanted([])
     }
@@ -201,21 +223,61 @@ public final class AtollProvider {
 
     // MARK: - Private
 
+    /// Providers only ever talk to the App Store edition (its app group, its ports).
     private var tokenKey: String {
-        AtollTokenKey.make(bundleIdentifier: bundleIdentifier, edition: serverInfo?.edition ?? AtollDiscovery.read()?.edition)
+        AtollTokenKey.make(bundleIdentifier: bundleIdentifier, edition: serverInfo?.edition ?? .appStore)
     }
 
-    private func didConnect() async {
-        let hello = AtollHelloParams(bundleIdentifier: bundleIdentifier, clientToken: tokenStore.token(for: tokenKey), role: .provider, sdk: "AtollRPC-swift/\(AtollRPCVersion)")
-        if let encoded = try? AtollJSONValue(encoding: hello),
-           let response = try? await connection.sendRequest(method: AtollMethod.hello, params: AnyCodable(json: encoded)),
-           response.error == nil,
-           let info = try? response.result?.jsonValue?.decode(AtollHelloResult.self) {
+    /// Throwing rejects the endpoint, and the connection moves on to the next candidate.
+    private func didConnect(via endpoint: RPCEndpoint) async throws {
+        let viaWebSocket = endpoint.isWebSocket
+        do {
+            let info = try await hello()
+            // Only the App Store edition takes providers over WebSocket; anything else on these ports is not Atoll.
+            if viaWebSocket, info.edition != .appStore { throw AtollRPCError.atollNotReachable }
             serverInfo = info
             setWanted(Set(info.capabilitiesWanted))
+        } catch where !viaWebSocket {
+            // The unix socket belongs to Atoll; carry on as before even without a handshake.
         }
+        transport = viaWebSocket ? .webSocket : .unixSocket
+        // Reconnects re-register silently; they never prompt (a revoked app must not ask again by itself).
         if !requestedCapabilities.isEmpty { _ = try? await sendRegistration() }
         notifyConnection(true)
+    }
+
+    private func hello() async throws -> AtollHelloResult {
+        let hello = AtollHelloParams(bundleIdentifier: bundleIdentifier, clientToken: tokenStore.token(for: tokenKey), role: .provider, sdk: "AtollRPC-swift/\(AtollRPCVersion)")
+        let response = try await connection.sendRequest(method: AtollMethod.hello, params: AnyCodable(json: try AtollJSONValue(encoding: hello)))
+        if let error = response.error {
+            throw AtollRPCError.rpcError(code: error.code, message: error.message, data: nil)
+        }
+        guard let info = try response.result?.jsonValue?.decode(AtollHelloResult.self) else {
+            throw AtollRPCError.unknown("Invalid hello response")
+        }
+        return info
+    }
+
+    /// Over WebSocket Atoll can't check who is calling, so an app it doesn't know asks the user first.
+    /// The unix socket keeps its rules: Atoll trusts its own team's signature there and answers others `notPaired`.
+    private func authorizeIfNeeded(_ capabilities: [AtollCapability]) async throws {
+        guard transport == .webSocket, serverInfo?.authorized == false else { return }
+        let params: AtollJSONValue = .object([
+            "bundleIdentifier": .string(bundleIdentifier),
+            "capabilities": .array(capabilities.map { .string($0.rawValue) }),
+        ])
+        let response = try await connection.sendRequest(method: AtollMethod.requestAuthorization, params: AnyCodable(json: params), timeout: Self.authorizationTimeout)
+        if let error = response.error {
+            throw AtollRPCError.rpcError(code: error.code, message: error.message, data: nil)
+        }
+        guard let result = try? response.result?.jsonValue?.decode(AtollAuthorizationResult.self) else {
+            throw AtollRPCError.unknown("Invalid authorization response")
+        }
+        guard result.authorized else {
+            throw AtollRPCError.rpcError(code: AtollRPCErrorCode.notPaired.rawValue, message: "Atoll did not allow this provider", data: nil)
+        }
+        if let token = result.clientToken, !token.isEmpty { tokenStore.setToken(token, for: tokenKey) }
+        serverInfo?.authorized = true
     }
 
     private func sendRegistration() async throws -> AtollProviderRegistrationResult {
@@ -236,8 +298,19 @@ public final class AtollProvider {
     }
 
     private func handleNotification(_ method: String, _ params: AtollJSONValue?) {
-        guard method == AtollMethod.providerStatus, let status = try? params?.decode(AtollProviderStatus.self) else { return }
-        setWanted(Set(status.wantsEvents))
+        switch method {
+        case AtollMethod.providerStatus:
+            guard let status = try? params?.decode(AtollProviderStatus.self) else { return }
+            setWanted(Set(status.wantsEvents))
+        case AtollMethod.authorizationDidChange where params?["isAuthorized"]?.boolValue == false:
+            // The user revoked this app in Atoll's settings.
+            tokenStore.setToken(nil, for: tokenKey)
+            serverInfo?.authorized = false
+            acceptedCapabilities = []
+            setWanted([])
+        default:
+            break
+        }
     }
 
     private func handleRequest(_ method: String, _ params: AtollJSONValue?) async -> RPCRequestOutcome {
@@ -264,4 +337,12 @@ public final class AtollProvider {
         wantedCapabilities = wanted
         for continuation in wantedContinuations.values { continuation.yield(wanted) }
     }
+}
+
+/// How a provider reaches Atoll.
+public enum AtollProviderTransport: String, Sendable, Equatable {
+    /// The app group unix socket; Atoll checks the provider's code signature.
+    case unixSocket
+    /// The loopback WebSocket fallback; the user approved the provider in Atoll.
+    case webSocket
 }

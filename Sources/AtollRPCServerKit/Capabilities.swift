@@ -36,6 +36,7 @@ public enum AtollMethod {
     public static let providerEvent = "atoll.provider.event"
     public static let providerCommand = "atoll.provider.command"
     public static let providerStatus = "atoll.provider.status"
+    public static let authorizationDidChange = "atoll.authorizationDidChange"
 }
 
 /// JSON-RPC error codes. Codes -32000 … -32005 exist since v1.

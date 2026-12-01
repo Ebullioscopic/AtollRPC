@@ -9,6 +9,7 @@ Protocol v2. Clients remain compatible with Atoll builds that speak protocol v1,
 ### Added
 
 - `AtollProvider` for capability providers: registration, wanted-capability updates, typed events (`system.volume`, `system.brightness`, `system.keyboardBacklight`, `system.focus`, `media.nowPlaying`, `device.bluetoothBattery`) and typed commands (`media.command`, volume, brightness, keyboard backlight, `system.hud`). Connection-state callbacks and single-flight connection.
+- Provider WebSocket fallback: when the app group container or its socket can't be reached (macOS 15+ denies it to non-sandboxed apps without a provisioning profile), `AtollProvider` connects to the App Store edition on `ws://127.0.0.1:9021…9029`, checks the edition in `atoll.hello`, and asks the user's approval (`atoll.requestAuthorization` with the capabilities) before registering. `transport`, `AtollRPCAppStorePorts` and the `webSocketPorts:` initialiser parameter.
 - Unix domain socket transport with 4-byte big-endian length framing.
 - `rpc.json` discovery file in the Atoll app group container, modelled by `AtollDiscovery`.
 - Automatic endpoint selection: discovered socket, advertised port, 9021, then 9020.

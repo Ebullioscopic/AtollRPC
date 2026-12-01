@@ -14,21 +14,42 @@ enum RPCEndpoint: Equatable, Sendable, CustomStringConvertible {
         }
     }
 
+    var isWebSocket: Bool {
+        if case .webSocket = self { return true }
+        return false
+    }
+
     /// Candidates in the order a client should try them.
     ///
     /// An explicit host/port means exactly that endpoint (v1 behaviour). Otherwise:
     /// the discovery file's socket, its advertised port, the App Store edition's
     /// default port, then the open-source edition's port.
-    static func candidates(host: String?, port: Int?, discovery: AtollDiscovery?, discoveryDirectory: URL, allowWebSocket: Bool = true) -> [RPCEndpoint] {
-        if let port { return allowWebSocket ? [.webSocket(host: host ?? "127.0.0.1", port: port)] : [] }
+    static func candidates(host: String?, port: Int?, discovery: AtollDiscovery?, discoveryDirectory: URL) -> [RPCEndpoint] {
+        if let port { return [.webSocket(host: host ?? "127.0.0.1", port: port)] }
         var result: [RPCEndpoint] = []
         if let socket = discovery?.socketURL(in: discoveryDirectory) { result.append(.unixSocket(socket)) }
-        guard allowWebSocket else { return result }
         if let advertised = discovery?.port { result.append(.webSocket(host: "127.0.0.1", port: advertised)) }
         for fallback in [RPCEndpoint.webSocket(host: "127.0.0.1", port: AtollRPCAppStorePort),
                          .webSocket(host: "localhost", port: AtollRPCDefaultPort)] where !result.contains(fallback) {
             result.append(fallback)
         }
+        return result
+    }
+
+    /// Candidates for a provider: the unix socket from the discovery file first, then
+    /// the App Store edition's loopback WebSocket ports (the advertised one first).
+    ///
+    /// The WebSocket fallback exists for providers that can't read the app group
+    /// container (non-sandboxed apps without a provisioning profile on macOS 15+).
+    static func providerCandidates(discovery: AtollDiscovery?, discoveryDirectory: URL, webSocketPorts: [Int]) -> [RPCEndpoint] {
+        var result: [RPCEndpoint] = []
+        if let socket = discovery?.socketURL(in: discoveryDirectory) { result.append(.unixSocket(socket)) }
+        var ports = webSocketPorts
+        if let advertised = discovery?.port, let index = ports.firstIndex(of: advertised) {
+            ports.remove(at: index)
+            ports.insert(advertised, at: 0)
+        }
+        result += ports.map { .webSocket(host: "127.0.0.1", port: $0) }
         return result
     }
 }
@@ -66,8 +87,14 @@ final class WebSocketChannel: RPCChannel, @unchecked Sendable {
         lock.withLock { self.task = task }
         task.resume()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let resumed = OSAllocatedFlag()
             task.sendPing { error in
+                guard resumed.set() else { return }
                 if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+            }
+            // Something other than Atoll may hold the port and never answer.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+                if resumed.set() { task.cancel(); continuation.resume(throwing: AtollRPCError.timeout) }
             }
         }
     }
