@@ -2,7 +2,7 @@
 
 ## Connection Lifecycle
 
-AtollRPC communicates with Atoll over a WebSocket connection to `ws://localhost:9020`.
+AtollRPC communicates with Atoll over the unix domain socket advertised in Atoll's discovery file, falling back to WebSocket on port 9021 (App Store edition) and then 9020 (open-source edition). See [Transports](Transports.md).
 
 ### Connecting
 

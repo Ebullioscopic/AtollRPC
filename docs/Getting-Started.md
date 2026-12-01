@@ -8,7 +8,7 @@ Add AtollRPC to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Ebullioscopic/AtollRPC.git", from: "1.0.0")
+    .package(url: "https://github.com/Ebullioscopic/AtollRPC.git", from: "2.0.0")
 ]
 ```
 
@@ -20,9 +20,9 @@ Or in Xcode: **File → Add Package Dependencies** → paste the repository URL.
 |-------------|---------|
 | macOS | 13.0+ |
 | Swift | 6.0+ |
-| Atoll | 1.0.0+ (with RPC server enabled) |
+| Atoll | 1.0.0+ (with RPC server enabled); protocol v2 for providers |
 
-> **Note:** AtollRPC has **zero external dependencies** — it uses Foundation's `URLSessionWebSocketTask` for WebSocket communication.
+> **Note:** AtollRPC has **zero external dependencies**. It uses Network.framework for the unix socket and Foundation's `URLSessionWebSocketTask` for WebSocket.
 
 ## Your First Live Activity
 
@@ -104,7 +104,7 @@ All visual elements in Atoll are described using **descriptor** structs. Each de
 Connect → Authorize → Present → Update → Dismiss
 ```
 
-1. **Connect** — establish the WebSocket connection
+1. **Connect** — establish the connection (unix socket or WebSocket)
 2. **Authorize** — request permission from the user
 3. **Present** — send a descriptor to display content
 4. **Update** — send an updated descriptor with the same `id`
@@ -113,11 +113,11 @@ Connect → Authorize → Present → Update → Dismiss
 ### Singleton vs Custom Instance
 
 ```swift
-// Singleton (connects to localhost:9020)
+// Singleton (discovers Atoll: unix socket, then 9021, then 9020)
 let client = AtollRPCClient.shared
 
-// Custom instance (different port or host)
-let client = AtollRPCClient(host: "localhost", port: 9021)
+// Custom instance pinned to one WebSocket port
+let client = AtollRPCClient(host: "localhost", port: AtollRPCAppStorePort)
 ```
 
 ## Next Steps

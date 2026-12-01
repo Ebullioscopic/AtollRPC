@@ -4,166 +4,124 @@
 [![Platform](https://img.shields.io/badge/Platform-macOS%2013.0+-lightgrey.svg)](https://www.apple.com/macos/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A Swift SDK for third-party macOS apps to display **live activities**, **lock screen widgets**, and **notch experiences** in [Atoll](https://github.com/Ebullioscopic/Atoll) via JSON-RPC over WebSocket.
-
 <p align="center">
     <img src=".github/assets/AtollRPC.png" alt="AtollRPC" width="180">
 </p>
 
-Unlike [AtollExtensionKit](https://github.com/Ebullioscopic/AtollExtensionKit) (which uses XPC and requires matching bundle IDs, making it not ideal for App Store), AtollRPC allows **any** application to communicate with Atoll, while being App Store safe.
+AtollRPC is the Swift SDK for talking to [Atoll](https://github.com/Ebullioscopic/Atoll) over JSON-RPC 2.0. It serves two kinds of apps:
+
+- **Client apps** present live activities, lock screen widgets and notch experiences.
+- **Capability providers** supply system data and control to Atoll: volume and brightness changes, now playing information, media commands, Bluetooth battery levels and Focus state.
+
+Any app can connect; no shared bundle identifier or XPC service is needed. Version 2.0 adds a unix domain socket transport with automatic discovery, a `hello` handshake, persistent client tokens and the provider role, while remaining compatible with Atoll builds that speak protocol v1.
 
 ## Requirements
 
-- macOS 13.0+
-- Swift 6.0+
-- Atoll with RPC server enabled (v1.0.0+)
+- macOS 13.0 or later
+- Swift 6.0 or later
+- Atoll with its RPC server enabled. Providers require an Atoll build that speaks protocol v2.
 
 ## Installation
 
-### Swift Package Manager
+Add the package with Swift Package Manager:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Ebullioscopic/AtollRPC.git", from: "1.0.0")
+    .package(url: "https://github.com/Ebullioscopic/AtollRPC.git", from: "2.0.0")
 ]
 ```
 
-## Quick Start
+Then add the `AtollRPC` product to your target. `AtollRPC` re-exports `AtollRPCServerKit`, the dependency-free module holding the wire types; host implementations can depend on `AtollRPCServerKit` alone.
+
+## Quick start: show a live activity
 
 ```swift
 import AtollRPC
 
-let client = AtollRPCClient.shared
+@MainActor
+func showFocusTimer() async throws {
+    let client = AtollRPCClient.shared
+    try await client.connect()
 
-// Connect to Atoll
-try await client.connect()
+    // Atoll asks the user once; approval is remembered with a client token.
+    guard try await client.requestAuthorization() else { return }
 
-// Request authorization
-let authorized = try await client.requestAuthorization()
-
-if authorized {
-    // Present a live activity
     let activity = AtollLiveActivityDescriptor(
-        id: "my-timer",
-        title: "Timer",
-        subtitle: "25:00",
+        id: "focus-timer",
+        title: "Focus",
+        subtitle: "Deep work",
         leadingIcon: .symbol(name: "timer"),
-        accentColor: .blue,
-        centerTextStyle: .inheritUser,
-        sneakPeekConfig: .standard(duration: 3.0),
-        sneakPeekTitle: "Timer",
-        sneakPeekSubtitle: "25 min"
+        trailingContent: .countdownText(targetDate: Date().addingTimeInterval(25 * 60)),
+        accentColor: .orange,
+        sneakPeekConfig: .standard(duration: 3)
     )
     try await client.presentLiveActivity(activity)
+
+    client.onActivityDismiss(activityID: activity.id) {
+        print("Dismissed by the user")
+    }
 }
 ```
 
-## API Reference
+Update with `updateLiveActivity(_:)` and remove with `dismissLiveActivity(activityID:)`. Lock screen widgets and notch experiences follow the same present, update and dismiss pattern.
 
-### Connection
-
-| Method | Description |
-|--------|-------------|
-| `connect()` | Connect to Atoll RPC server (auto-reconnects) |
-| `disconnect()` | Disconnect from Atoll |
-| `isConnected` | Check connection status |
-
-### Authorization
-
-| Method | Description |
-|--------|-------------|
-| `requestAuthorization()` | Request user authorization |
-| `checkAuthorization()` | Check current authorization status |
-| `onAuthorizationChange(_:)` | Register callback for authorization changes |
-| `onAtollLifecycleChange(emitCurrentState:_:)` | Register callback for Atoll active/idle lifecycle changes |
-
-### Live Activities
-
-| Method | Description |
-|--------|-------------|
-| `presentLiveActivity(_:)` | Show a live activity in the notch |
-| `updateLiveActivity(_:)` | Update an existing live activity |
-| `dismissLiveActivity(activityID:)` | Remove a live activity |
-| `onActivityDismiss(activityID:callback:)` | Register dismissal callback |
-
-### Lock Screen Widgets
-
-| Method | Description |
-|--------|-------------|
-| `presentLockScreenWidget(_:)` | Show a lock screen widget |
-| `updateLockScreenWidget(_:)` | Update an existing widget |
-| `dismissLockScreenWidget(widgetID:)` | Remove a widget |
-| `onWidgetDismiss(widgetID:callback:)` | Register dismissal callback |
-
-### Notch Experiences
-
-| Method | Description |
-|--------|-------------|
-| `presentNotchExperience(_:)` | Show rich notch content |
-| `updateNotchExperience(_:)` | Update an existing experience |
-| `dismissNotchExperience(experienceID:)` | Remove an experience |
-| `onNotchExperienceDismiss(experienceID:callback:)` | Register dismissal callback |
-
-## Architecture
-
-AtollRPC communicates with Atoll over **JSON-RPC 2.0** on a **WebSocket** connection (`ws://localhost:9020`). The connection auto-reconnects with exponential backoff.
-
-```
-┌──────────────┐   JSON-RPC/WS   ┌─────────────┐
-│  Your App    │◄───────────────►│    Atoll     │
-│  (AtollRPC)  │  localhost:9020 │  (RPC Server)│
-└──────────────┘                 └─────────────┘
-```
-
-## Wire Compatibility Notes
-
-AtollRPC normalizes descriptor payloads before sending JSON-RPC requests to match
-Atoll's Codable decoding expectations.
-
-- `AtollLiveActivityPriority` is serialized as string values: `low`, `normal`, `high`, `critical`.
-- Color channels (`red`, `green`, `blue`, `alpha`) are serialized as numeric values.
-- Size dictionaries (`{ "width": ..., "height": ... }`) are normalized for host compatibility.
-- Missing top-level descriptor metadata is normalized to `{}`.
-
-These guarantees are applied automatically by the SDK.
-
-## Error Handling
+## Quick start: provide a capability
 
 ```swift
-do {
-    try await client.presentLiveActivity(descriptor)
-} catch let error as AtollRPCError {
-    switch error {
-    case .atollNotReachable:
-        print("Atoll is not running")
-    case .notAuthorized:
-        print("Please authorize in Atoll Settings")
-    case .invalidDescriptor(let reason):
-        print("Invalid descriptor: \(reason)")
-    default:
-        print(error.localizedDescription)
+import AtollRPC
+
+@MainActor
+func startProvider() async throws {
+    let provider = AtollProvider(displayName: "Volume Helper")
+
+    provider.onSystemCommand { command in
+        switch command {
+        case .setVolume(let level): print("set volume", level)
+        case .setMuted(let muted): print("mute", muted)
+        default: break
+        }
+    }
+
+    try await provider.register([.systemVolume])
+
+    // Run monitors only while Atoll wants their events.
+    for await wanted in provider.wantedCapabilityUpdates() {
+        if wanted.contains(.systemVolume) {
+            try await provider.sendVolumeChanged(AtollVolumeChange(
+                level: 0.5,
+                muted: false,
+                device: .init(name: "MacBook Pro Speakers", kind: .speakers),
+                source: .key
+            ))
+        }
     }
 }
 ```
 
-    ## Lifecycle Notifications
+Providers connect only over the unix socket. See [Providers](docs/Providers.md) for every capability, event and command.
 
-    Atoll publishes distributed lifecycle notifications when it launches and quits.
-    AtollRPC surfaces this through a callback API:
+## Editions, ports and discovery
 
-    ```swift
-    client.onAtollLifecycleChange { state in
-        switch state {
-        case .active:
-            // Atoll started and is ready
-            break
-        case .idle:
-            // Atoll quit; move your app to idle mode
-            break
-        }
-    }
-    ```
+Atoll ships in two editions, each with its own WebSocket port:
+
+| Edition | `AtollEdition` | WebSocket port | Constant |
+|---------|----------------|----------------|----------|
+| Open source | `.openSource` | 9020 | `AtollRPCDefaultPort` |
+| Mac App Store | `.appStore` | 9021 | `AtollRPCAppStorePort` |
+
+Both editions also listen on a unix domain socket and advertise it in a discovery file, `rpc.json`, in `~/Library/Group Containers/9Y64TRM77N.com.ebullioscopic.atoll/`. Created without a port, `AtollRPCClient` tries, in order: the socket named in the discovery file, the port the file advertises, 9021, then 9020. Passing a `port` pins the client to that WebSocket endpoint, as in 1.x. Details are in [Transports](docs/Transports.md).
+
+## Documentation
+
+- [Getting Started](docs/Getting-Started.md)
+- [Connection and Authorization](docs/Connection-And-Authorization.md)
+- [Live Activities](docs/Live-Activities.md), [Lock Screen Widgets](docs/Lock-Screen-Widgets.md), [Notch Experiences](docs/Notch-Experiences.md)
+- [Providers](docs/Providers.md)
+- [Transports](docs/Transports.md)
+- [Migrating from 1.x](docs/Migration-v2.md)
+- [Error Handling](docs/Error-Handling.md)
+- [Changelog](CHANGELOG.md)
 
 ## License
 
-MIT License — see [LICENSE](LICENSE) for details.
+MIT. See [LICENSE](LICENSE).
